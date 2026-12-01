@@ -30,8 +30,7 @@ namespace ep {
 /*! \brief Readiness flags of an overlapped op: 1D int32, one flag per `granularity` units of the
  *         signaled tensor (rows of recv_tokens for a dispatch, hidden columns for a combine). */
 struct EpSignal {
-  // int32 readiness signal, one entry per granularity units; reset to -1, set to the slot index i
-  // when that unit is ready (consumer waits for signal[s] == s).
+  // Reset to -1; slot s is set to s once its unit is ready (consumer waits for ready[s] == s).
   NVTETensor ready;
   size_t granularity;
 };
@@ -168,10 +167,9 @@ class EPBackend {
                                             int num_tokens, const NVTEEpLayerConfig* layer_cfg,
                                             bool* owned);
 
-  // Build the dispatch in/out structs and issue ncclEpDispatch on the resolved
-  // handle. When recv_tokens_per_expert != nullptr (count mode), it is wired to
-  // layout_info.expert_counters so the dispatch writes per-expert recv counts; likewise
-  // expert_token_offsets to layout_info.expert_offsets.
+  // Issue ncclEpDispatch on the resolved handle. When recv_tokens_per_expert != nullptr (count
+  // mode), it is wired to layout_info.expert_counters so the dispatch writes per-expert recv
+  // counts; likewise expert_token_offsets to layout_info.expert_offsets.
   // Caller must hold mutex_.
   void issue_dispatch_locked(ncclEpHandle_t handle, const NVTETensor topk_idx,
                              const NVTETensor tokens, const NVTECommWindow& tokens_win,
