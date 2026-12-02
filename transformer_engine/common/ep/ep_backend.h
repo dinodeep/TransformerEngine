@@ -57,8 +57,8 @@ class EPBackend {
 
   // Runs the routing AllGather into handle_mem; seeds the handle cache with layer_cfg when enabled.
   void prepare(NVTETensor handle_mem, const NVTETensor topk_idx, NVTETensor recv_tokens_per_expert,
-               NVTETensor total_recv_tokens_per_rank, NVTEEpLayerConfig layer_cfg,
-               cudaStream_t stream);
+               NVTETensor total_recv_tokens_per_rank, NVTETensor expert_offsets,
+               NVTEEpLayerConfig layer_cfg, cudaStream_t stream);
 
   // Per-step ops below require a prior prepare(). A non-null layer_cfg binds the handle from
   // handle_mem; null uses the handle cache (NVTE_EP_HANDLE_CACHE_SIZE != 0).
