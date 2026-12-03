@@ -270,6 +270,20 @@ size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_loc
                                size_t recv_capacity, int with_weight_grad, int mxfp8,
                                const NVTEEpLayerConfig* layer_cfg);
 
+/*! \brief Compile every GEMM launch the four calls of a layer make (BF16 or, with mxfp8, MXFP8),
+ *         ahead of the calls.
+ *
+ *  nvte_ep_overlap_prepare compiles each call's main GEMM; the calls still compile their GEMM
+ *  tails, weight-gradient launches and MXFP8 requants on first use, which re-enters Python. A
+ *  framework that runs the calls from an execution thread or inside a CUDA graph capture (e.g. an
+ *  XLA command buffer) calls this first, while tracing, after the EP group is bootstrapped. It also
+ *  lets NCCL EP allocate the group's handle scratch outside any capture. Takes the arguments of
+ *  nvte_ep_overlap_prepare; fp32_weight_grad selects a float32 rather than bfloat16 weight_grad.
+ */
+void nvte_ep_overlap_compile(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
+                             size_t recv_capacity, int with_weight_grad, int fp32_weight_grad,
+                             int mxfp8, const NVTEEpLayerConfig* layer_cfg);
+
 #ifdef __cplusplus
 }
 #endif
