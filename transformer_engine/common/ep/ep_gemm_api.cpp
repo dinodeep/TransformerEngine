@@ -15,9 +15,12 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -653,6 +656,126 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
   return need;
 }
 
+// Compiles (or finds cached) every GEMM, GEMM tail, weight-gradient launch and MXFP8 requant that
+// the four calls of a layer make, with the configurations those calls build for the operands a
+// framework passes (int32 expert offsets; MXFP8: columnwise grad_expert_out and grad_gemm_out, the
+// columnwise act_out and the rowwise wgrad_input), so that a later call only looks up cached
+// kernels. Mirrors the entry points below; keep them in sync.
+void nvte_ep_overlap_compile(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
+                             size_t recv_capacity, int with_weight_grad, int fp32_weight_grad,
+                             int mxfp8, const NVTEEpLayerConfig* layer_cfg) {
+  NVTE_API_CALL(nvte_ep_overlap_compile);
+  using namespace transformer_engine;
+  const size_t ne = num_local_experts;
+  const size_t rows = recv_capacity;
+  const bool is_mx = mxfp8 != 0;
+  const NVTEScalingMode mx = is_mx ? NVTE_MXFP8_1D_SCALING : NVTE_DELAYED_TENSOR_SCALING;
+  const bool wg = with_weight_grad != 0;
+  const bool fp32_out = fp32_weight_grad != 0;
+  ep::WorkspaceLayout layout;
+  // The overlapped calls can run inside CUDA graphs (XLA command buffers); let NCCL EP allocate the
+  // group's handle scratch now, outside any capture, instead of on a first captured call.
+  ep::EPBackend::get().warm_handle_scratch(ep::normalize_layer_config(layer_cfg));
+  // The weight gradient of a backward call (make_wgrad, needs_descriptors and launch_wgrad): the
+  // descriptors-only launch when it reads descriptors, then each {clusters, wait_primary_at_start,
+  // signal_unit_tokens} launch.
+  const auto compile_wgrad = [&](const EpGemmContext& ctx, size_t m, size_t n,
+                                 size_t base_signal_unit_tokens,
+                                 std::initializer_list<std::tuple<int, bool, size_t>> launches) {
+    const size_t routed_tokens =
+        static_cast<size_t>(ctx.group.max_tokens_per_rank) * ctx.layer_cfg.top_k;
+    const ep::EpWgradConfig base{rows,  m,
+                                 n,     ne,
+                                 1,     fp32_out,
+                                 false, false,
+                                 base_signal_unit_tokens,
+                                 mx,    false,
+                                 ctx.alignment(),
+                                 routed_tokens};
+    NVTE_CHECK(base.workspace_layout().has_value(),
+               "cannot query the weight-gradient workspace layout");
+    if (base.is_mxfp8() && base.reads_descriptors()) {
+      ep::EpWgradConfig config = base;
+      config.descriptors_only = true;
+      get_gemm(config, &layout);
+    }
+    for (const auto& [clusters, wait_primary_at_start, signal_unit_tokens] : launches) {
+      if (clusters <= 0) continue;
+      ep::EpWgradConfig config = base;
+      config.num_clusters = clusters;
+      config.wait_primary_at_start = wait_primary_at_start;
+      config.signal_unit_tokens = signal_unit_tokens;
+      get_gemm(config, &layout);
+    }
+  };
+  // The columnwise MXFP8 copies of grad_expert_out and wgrad_input (launch_requant): the
+  // warp-tile kernel, keyed by the column count only.
+  const auto compile_requant = [&](size_t cols) {
+    const cutedsl_backend::MXFP8RequantConfig requant{
+        DType::kFloat8E4M3, 0, cols, 0, 0, /*swizzled=*/true, /*rowwise_output=*/false,
+        /*return_dequantized=*/false, /*pdl=*/true};
+    NVTE_CHECK(requant.get_kernel().has_value(),
+               "the EP MXFP8 requant is not available: needs NVTE_ENABLE_CUTEDSL_BACKEND=1, "
+               "NVTE_MOE_OVERLAP=1 and SM 10.0, 10.3 or 10.7");
+  };
+  // nvte_ep_dispatch_gemm_fwd: FC1 + SwiGLU beside the dispatch, and its tail.
+  {
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
+    if (is_mx) check_ep_mxfp8_dims(hidden_dim, ffn_dim, ctx.alignment());
+    const ep::EpDispatchGemmConfig config{rows, hidden_dim,       2 * ffn_dim,
+                                          ne,   ctx.num_clusters, false,
+                                          mx,   ctx.alignment(),  dispatch_writes_layout(ctx, ne)};
+    get_gemm(config, &layout);
+    const int tail_clusters = ctx.all_clusters - ctx.num_clusters;
+    if (tail_clusters > 0) get_tail_gemm(config, tail_clusters, layout, "the GEMM tail");
+  }
+  // nvte_ep_combine_gemm_fwd: FC2 beside the combine.
+  {
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms);
+    get_gemm(combine_fwd_config(ctx, rows, ffn_dim, hidden_dim, ne, mx), &layout);
+  }
+  // nvte_ep_combine_gemm_bwd: FC2 dgrad + dSwiGLU and the FC2 weight gradient [hidden, ffn]. BF16:
+  // the weight gradient on every SM behind the dispatch flags. MXFP8: the dGLU tail, the requant
+  // of the columnwise grad_expert_out, then the weight gradient's base and tail.
+  {
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
+    ep::EpDispatchGemmConfig config{rows, hidden_dim, ffn_dim,        ne, ctx.num_clusters,
+                                    true, mx,         ctx.alignment()};
+    config.d_col = is_mx;
+    config.h = is_mx;
+    get_gemm(config, &layout);
+    if (is_mx) {
+      compile_requant(hidden_dim);
+      const int tail_clusters = ctx.all_clusters - ctx.num_clusters;
+      if (tail_clusters > 0) get_tail_gemm(config, tail_clusters, layout, "the dGLU tail");
+      if (wg) {
+        const int base_clusters = fp32_out ? ctx.all_clusters : ctx.num_clusters;
+        compile_wgrad(ctx, hidden_dim, ffn_dim, 0,
+                      {{base_clusters, true, 0}, {ctx.all_clusters - base_clusters, false, 0}});
+      }
+    } else if (wg) {
+      const size_t signal_unit_tokens = ctx.signal_unit_tokens();
+      compile_wgrad(ctx, hidden_dim, ffn_dim, signal_unit_tokens,
+                    {{ctx.all_clusters, true, signal_unit_tokens}});
+    }
+  }
+  // nvte_ep_dispatch_gemm_bwd: FC1 dgrad, the MXFP8 requant of the columnwise wgrad_input, and the
+  // FC1 weight gradient [2 * ffn, hidden] beside the backward combine.
+  {
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms);
+    const bool plain = wg && ctx.num_clusters > 0;
+    const size_t n_chunk = plain ? 0 : combine_chunk(hidden_dim);
+    get_gemm(ep::EpCombineGemmConfig{rows, 2 * ffn_dim, hidden_dim, ne,
+                                     wg ? ctx.all_clusters : ctx.num_clusters, n_chunk, !plain,
+                                     true, mx, ctx.alignment()},
+             &layout);
+    if (wg) {
+      if (is_mx) compile_requant(hidden_dim);
+      compile_wgrad(ctx, 2 * ffn_dim, hidden_dim, 0, {{ctx.num_clusters, true, 0}});
+    }
+  }
+}
+
 void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
                                const NVTETensor tokens, NVTECommWindow tokens_win,
                                const NVTETensor topk_weights, const NVTETensor weight,
@@ -1218,6 +1341,11 @@ extern "C" {
 
 size_t nvte_ep_overlap_workspace_size(size_t, size_t, size_t, size_t, int, int,
                                       const NVTEEpLayerConfig*, const NVTEEpOverlapConfig*) {
+  ep_gemm_not_built();
+}
+
+void nvte_ep_overlap_compile(size_t, size_t, size_t, size_t, int, int, int,
+                             const NVTEEpLayerConfig*) {
   ep_gemm_not_built();
 }
 
