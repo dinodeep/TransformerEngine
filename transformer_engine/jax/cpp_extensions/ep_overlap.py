@@ -96,7 +96,9 @@ def ep_overlap_prepare(
         "topk_idx_dtype": int(jax_dtype_to_te_dtype(jnp.dtype(topk_idx_dtype))),
     }
     transformer_engine_jax.ep_overlap_compile(fp32_weight_grad=False, mxfp8=bool(mxfp8), **args)
-    return int(transformer_engine_jax.ep_overlap_prepare(mxfp8=bool(mxfp8), **args))
+    return int(
+        transformer_engine_jax.ep_overlap_prepare(mxfp8=bool(mxfp8), **args)
+    )  # workspace bytes
 
 
 _E4M3 = jnp.float8_e4m3fn
@@ -120,8 +122,11 @@ def _sds(shape, dtype):
 
 
 def _empty(dtype=_E8M0):
-    """Zero-size placeholder for an operand the scaling mode does not use."""
-    return jnp.zeros((0,), dtype)
+    """Placeholder for an operand the scaling mode does not use (the handlers ignore it). One
+    element, not zero-size: on the collective stream (compute_on("gpu_stream:collective")) a
+    zero-size constant makes this XLA crash at compile time (LLVM "address space must be a 24-bit
+    integer"; see also ep.empty_token_scale)."""
+    return jnp.zeros((1,), dtype)
 
 
 def _mxfp8(scaling_mode):
@@ -142,7 +147,7 @@ def ep_dispatch_gemm_fwd(
 ):
     """Dispatch || FC1 + SwiGLU. tokens [T,H] (MXFP8: compact scales [T,H/32]); w1 [E,2F,H] (MXFP8:
     swizzled scales). Returns (recv_tokens [R,H], recv_scale_inv, recv_w [R] f32, gemm_out [R,2F]
-    bf16, act_out [R,F], act_out_scale_inv, counts [E] i32, offsets [E+4] i32 (use [3:]),
+    bf16, act_out [R,F], act_out_scale_inv, counts [E] i32, offsets [2(E+2)] i32 = [E+2] int64 pairs (use [2::2]),
     total_recv_tokens [1] i32 (pre-drop, so it exposes an overflow), handle_mem). BF16: act_out =
     silu(gate)*up*prob and the scale outputs are zero-size. MXFP8: act_out = silu(gate)*up (the
     routing weight is applied to FC2's output)."""
@@ -163,9 +168,11 @@ def ep_dispatch_gemm_fwd(
         _sds((R, F2), jnp.bfloat16),
         _sds((R, F), data),
         _sds((R * F // 32,) if mx else (0,), _E8M0),
-        _sds((E,), jnp.int32),
-        _sds((E + 4,), jnp.int32),
-        _sds((1,), jnp.int32),
+        # int64 counts, offsets and total as int32 pairs (low word first): JAX without x64 has no
+        # int64 arrays.
+        _sds((2 * E,), jnp.int32),
+        _sds((2 * (E + 2),), jnp.int32),
+        _sds((2,), jnp.int32),
         _sds((hm,), jnp.uint8),
         _sds((ws,), jnp.uint8),
     )
@@ -178,7 +185,12 @@ def ep_dispatch_gemm_fwd(
         _empty() if w1_scale_inv is None else w1_scale_inv,
         **_attrs(K, alignment, topk_idx.dtype, scaling_mode),
     )
-    return tuple(res[:10])
+    res = list(res[:10])
+    # int64 pairs -> int32 values (the low words) for the counts and the total; the offsets stay
+    # int64 pairs, as the backward calls take them.
+    res[6] = res[6][::2]
+    res[8] = res[8][:1]
+    return tuple(res)
 
 
 def ep_combine_gemm_fwd(
@@ -238,7 +250,7 @@ def ep_combine_gemm_bwd(
     scaling_mode=ScalingMode.NO_SCALING,
     topk_idx_dtype=jnp.int32,
 ):
-    """Combine bwd || FC2 dgrad + dSwiGLU, + FC2 wgrad. offsets: the [E+4] i32 expert_token_offsets
+    """Combine bwd || FC2 dgrad + dSwiGLU, + FC2 wgrad. offsets: the [2(E+2)] i32 (int64 pairs) expert_token_offsets
     of :func:`ep_dispatch_gemm_fwd`. BF16: w2 [E,H,F] and wgrad_input = the
     forward act_out. MXFP8: dy [T,H] E4M3 with compact scales, w2 the columnwise [E,H,F] copy with
     swizzled scales; the call writes the columnwise activation the wgrad reads. Returns
@@ -306,7 +318,7 @@ def ep_dispatch_gemm_bwd(
     scaling_mode=ScalingMode.NO_SCALING,
     topk_idx_dtype=jnp.int32,
 ):
-    """FC1 dgrad + FC1 wgrad || dispatch bwd. offsets: the [E+4] i32 expert_token_offsets of
+    """FC1 dgrad + FC1 wgrad || dispatch bwd. offsets: the [2(E+2)] i32 (int64 pairs) expert_token_offsets of
     :func:`ep_dispatch_gemm_fwd`. BF16: w1 [E,2F,H]. MXFP8: grad_gemm_out rowwise and
     columnwise with swizzled scales, w1 the columnwise copy, recv_tokens with the forward's compact
     scales. Returns (grad_tokens [T,H] bf16, grad_topk_weights [T,K] f32, d_w1 [E,2F,H])."""
