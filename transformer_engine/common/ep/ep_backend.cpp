@@ -351,8 +351,7 @@ void EPBackend::warm_handle_scratch(NVTEEpLayerConfig layer_cfg) {
     std::lock_guard<std::mutex> lock(mutex_);
     NVTE_CHECK(initialized_, "EPBackend not initialized");
     ScopedHandle guard(open_handle(handle_mem, size, layer_cfg.top_k,
-                                   layer_cfg.dispatch_output_per_expert_alignment),
-                       /*owned=*/true);
+                                   layer_cfg.dispatch_output_per_expert_alignment));
   }
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
   NVTE_CHECK_CUDA(cudaFree(handle_mem));
