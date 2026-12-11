@@ -4,14 +4,22 @@
 """Per-device FFI calls for the EP/GEMM overlap (FusedMoE) path.
 
 Each function wraps one ``nvte_ep_*_gemm_*`` call of ``ep_gemm.h``: an NCCL EP dispatch or combine
-overlapped with the CuTeDSL grouped GEMMs through device readiness signals, on XLA's stream.
+overlapped with the CuTeDSL grouped GEMMs through device readiness signals, on one XLA stream.
 They take and return *per-device* arrays and must be called inside ``shard_map`` (all mesh axes
 manual), one call per device, in the same order on every rank.
 
+With ``NVTE_EP_OVERLAP_COLLECTIVE_STREAM=1``, the two calls that launch a combine (the forward
+combine with FC2, :func:`ep_combine_gemm_fwd`, and the dispatch backward with the FC1 dgrad and
+wgrad, :func:`ep_dispatch_gemm_bwd`) run on XLA's collective stream, as the plain EP calls of
+``ep.py`` do: XLA then schedules them as asynchronous collectives, serialized with the other
+collectives and overlapped with independent compute, rather than in line on the compute stream
+where the combine's communication tail can be exposed. The forward dispatch and the combine
+backward always stay on the compute stream.
+
 Each call takes a ``scaling_mode``: ``ScalingMode.NO_SCALING`` (BF16) or
 ``ScalingMode.MXFP8_1D_SCALING`` (E4M3 data, E8M0 scales per 32 elements). Scale arguments are
-optional and default to zero-size arrays, which is how BF16 calls pass them; the MXFP8-only
-outputs are zero-size under BF16. MXFP8 operand forms follow ``ep_gemm.h``: tokens, received rows
+optional: BF16 calls leave them unset and the handlers ignore them; the MXFP8-only outputs are
+zero-size under BF16. MXFP8 operand forms follow ``ep_gemm.h``: tokens, received rows
 and dY carry compact rowwise scales ``[rows, cols / 32]``; weights and GEMM inputs/outputs carry
 GEMM-swizzled scales (flat, ``rows * cols / 32``); the backward reads the weights columnwise.
 
@@ -30,6 +38,7 @@ from jax import ffi
 
 import transformer_engine_jax
 
+from .ep import _on_collective_stream
 from .misc import jax_dtype_to_te_dtype
 from ..quantize import ScalingMode
 
@@ -129,6 +138,28 @@ def _empty(dtype=_E8M0):
     return jnp.zeros((1,), dtype)
 
 
+def _ignored(operand):
+    """An operand of the same call, passed for an MXFP8-only operand that a BF16 call ignores.
+    The calls on XLA's collective stream take no placeholder constant: a constant operand of a
+    custom call that compute_on("gpu_stream:collective") wraps fails to compile on this XLA
+    (ptxas "Parsing error near '.N'", or a segfault in the fusion emitter)."""
+    return operand
+
+
+def _combines_on_collective_stream(func):
+    """Run ``func`` on XLA's collective stream when ``NVTE_EP_OVERLAP_COLLECTIVE_STREAM=1`` at trace
+    time, otherwise on the compute stream."""
+    on_collective_stream = _on_collective_stream(func)
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        if os.environ.get("NVTE_EP_OVERLAP_COLLECTIVE_STREAM", "0") == "1":
+            return on_collective_stream(*args, **kwargs)
+        return func(*args, **kwargs)
+
+    return wrapper
+
+
 def _mxfp8(scaling_mode):
     return scaling_mode == ScalingMode.MXFP8_1D_SCALING
 
@@ -193,6 +224,7 @@ def ep_dispatch_gemm_fwd(
     return tuple(res)
 
 
+@_combines_on_collective_stream
 def ep_combine_gemm_fwd(
     handle_mem,
     act_out,
@@ -220,14 +252,15 @@ def ep_combine_gemm_fwd(
         _sds((num_tokens, H), jnp.bfloat16),
         _sds((ws,), jnp.uint8),
     )
+    # BF16 passes recv_w for the ignored scale operands (see _ignored).
     _expert_out, result, _ws = ffi.ffi_call("te_ep_combine_gemm_fwd_ffi", outs)(
         handle_mem,
         act_out,
-        _empty() if act_out_scale_inv is None else act_out_scale_inv,
+        _ignored(recv_w) if act_out_scale_inv is None else act_out_scale_inv,
         recv_w,
         offsets,
         w2,
-        _empty() if w2_scale_inv is None else w2_scale_inv,
+        _ignored(recv_w) if w2_scale_inv is None else w2_scale_inv,
         **_attrs(top_k, alignment, topk_idx_dtype, scaling_mode),
     )
     return result
@@ -298,6 +331,7 @@ def ep_combine_gemm_bwd(
     return ggo, ggo_s, ggo_c, ggo_cs, grad_recv_w, d_w2
 
 
+@_combines_on_collective_stream
 def ep_dispatch_gemm_bwd(
     handle_mem,
     grad_gemm_out,
@@ -335,18 +369,20 @@ def ep_dispatch_gemm_bwd(
         _sds((R * H // 32,) if mx else (0,), _E8M0),
         _sds((ws,), jnp.uint8),
     )
+    # BF16 passes grad_recv_w for the ignored MXFP8 operands (see _ignored).
+    ignored = _ignored(grad_recv_w)
     res = ffi.ffi_call("te_ep_dispatch_gemm_bwd_ffi", outs)(
         handle_mem,
         grad_gemm_out,
-        _empty() if grad_gemm_out_scale_inv is None else grad_gemm_out_scale_inv,
-        _empty(_E4M3) if grad_gemm_out_col is None else grad_gemm_out_col,
-        _empty() if grad_gemm_out_col_scale_inv is None else grad_gemm_out_col_scale_inv,
+        ignored if grad_gemm_out_scale_inv is None else grad_gemm_out_scale_inv,
+        ignored if grad_gemm_out_col is None else grad_gemm_out_col,
+        ignored if grad_gemm_out_col_scale_inv is None else grad_gemm_out_col_scale_inv,
         grad_recv_w,
         offsets,
         w1,
-        _empty() if w1_scale_inv is None else w1_scale_inv,
+        ignored if w1_scale_inv is None else w1_scale_inv,
         recv_tokens,
-        _empty() if recv_scale_inv is None else recv_scale_inv,
+        ignored if recv_scale_inv is None else recv_scale_inv,
         **_attrs(top_k, alignment, topk_idx_dtype, scaling_mode),
     )
     _grt, grad_tokens, grad_topk, d_w1, _rc, _rcs, _ws = res
