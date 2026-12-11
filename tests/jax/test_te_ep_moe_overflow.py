@@ -129,6 +129,7 @@ def mesh():
             max_num_sms=COMM_SMS,
             drop_on_overflow=True,
             num_topk=TOPK,
+            overlap=True,
         )
     record_ep_bootstrap_signature_for_moe(
         num_experts=NUM_EXPERTS,

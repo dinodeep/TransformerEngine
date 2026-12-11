@@ -50,6 +50,8 @@ struct EpBootstrapParams {
   NVTEDType max_token_dtype = kNVTEBFloat16;
   bool drop_on_overflow = false;
   bool deterministic = true;
+  // Set when the overlapped ep_gemm.h calls run on the group (NVTEEpGroupConfig::overlap).
+  bool overlap = false;
   // When set, EP borrows XLA's comm (see below): no ncclCommInitRank at
   // bootstrap; nvte_ep_initialize is deferred to the first executable that
   // fetches the borrowed communicator.
@@ -68,6 +70,7 @@ static NVTEEpGroupConfig MakeEpGroupConfig(const EpBootstrapParams& p) {
                            .num_topk = p.num_topk,
                            .drop_on_overflow = p.drop_on_overflow,
                            .deterministic = p.deterministic,
+                           .overlap = p.overlap,
                            .dispatch_fwd_num_sms = p.dispatch_fwd_num_sms,
                            .combine_fwd_num_sms = p.combine_fwd_num_sms,
                            .dispatch_bwd_num_sms = p.dispatch_bwd_num_sms,
@@ -209,7 +212,7 @@ void SetEpBootstrapParams(pybind11::bytes unique_id_bytes_obj, int ep_size, int 
                           bool borrowed_comm, bool deterministic, int num_topk,
                           int dispatch_fwd_num_sms, int combine_fwd_num_sms,
                           int dispatch_bwd_num_sms, int combine_bwd_num_sms, int shuffle_num_sms,
-                          int preprocess_num_sms) {
+                          int preprocess_num_sms, bool overlap) {
   std::string uid_str = unique_id_bytes_obj;
   NVTE_CHECK(static_cast<int>(uid_str.size()) >= 128,
              "unique_id_bytes must be at least 128 bytes (ncclUniqueId size).");
@@ -241,6 +244,7 @@ void SetEpBootstrapParams(pybind11::bytes unique_id_bytes_obj, int ep_size, int 
     g_ep_params.drop_on_overflow = drop_on_overflow;
     g_ep_params.borrowed_comm = borrowed_comm;
     g_ep_params.deterministic = deterministic;
+    g_ep_params.overlap = overlap;
     g_ep_params_set = true;
   }
   // Borrowed-comm path defers NCCL init to the first executable; nothing eager.
@@ -820,7 +824,8 @@ size_t EpOverlapPrepare(size_t hidden_dim, size_t ffn_dim, size_t num_local_expe
       .dispatch_output_per_expert_alignment = dispatch_output_per_expert_alignment,
       .topk_idx_dtype = static_cast<NVTEDType>(topk_idx_dtype)};
   return nvte_ep_overlap_workspace_size(hidden_dim, ffn_dim, num_local_experts, recv_capacity,
-                                 with_weight_grad ? 1 : 0, mxfp8 ? 1 : 0, &layer_cfg);
+                                        with_weight_grad ? 1 : 0, mxfp8 ? 1 : 0, &layer_cfg,
+                                        nullptr);
 }
 
 void EpOverlapCompile(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
@@ -933,7 +938,7 @@ Error_Type EpDispatchGemmFwdFFI(
                               NVTECommWindow{nullptr, 0}, topk_weights_.data(), weight_.data(),
                               recv_tokens_.data(), recv_w_.data(), gemm_out_.data(),
                               act_out_.data(), counts_.data(), offsets_.data(), total_.data(),
-                              ws_.data(), NVTE_Activation_Type::SWIGLU, &layer_cfg, stream);
+                              ws_.data(), NVTE_EP_ACTIVATION_SWIGLU, &layer_cfg, nullptr, stream);
   });
 }
 
@@ -992,7 +997,7 @@ Error_Type EpCombineGemmFwdFFI(cudaStream_t stream, EpInstanceState* ep_state,
     auto ws_ = WrapBytes(workspace->untyped_data(), workspace->size_bytes());
     nvte_ep_combine_gemm_fwd(handle_mem_.data(), act_out_.data(), mxfp8 ? recv_w_.data() : nullptr,
                              offsets_.data(), weight_.data(), expert_out_.data(), result_.data(),
-                             ws_.data(), &layer_cfg, stream);
+                             ws_.data(), &layer_cfg, nullptr, stream);
   });
 }
 
@@ -1061,6 +1066,10 @@ Error_Type EpCombineGemmBwdFFI(
                     DtypeOf(grad_gemm_out), true);
     auto grad_recv_w_ =
         WrapF32(grad_recv_topk_weights->untyped_data(), grad_recv_topk_weights->element_count());
+    // The call adds the routing-weight gradient onto grad_recv_topk_weights (ep_gemm.h); this
+    // output has no other producer, so start it at zero.
+    NVTE_CHECK_CUDA(cudaMemsetAsync(grad_recv_topk_weights->untyped_data(), 0,
+                                    grad_recv_topk_weights->size_bytes(), stream));
     // MXFP8: the activation and the weight gradient's input are the columnwise act_col.
     TensorWrapper act_, wgrad_input_;
     if (mxfp8) {
@@ -1079,8 +1088,8 @@ Error_Type EpCombineGemmBwdFFI(
                              gemm_out_.data(), recv_w_.data(), offsets_.data(), weight_.data(),
                              wgrad_input_.data(), grad_expert_out_.data(), grad_gemm_out_.data(),
                              grad_recv_w_.data(), mxfp8 ? act_.data() : nullptr,
-                             weight_grad_.data(), 0, ws_.data(), NVTE_Activation_Type::SWIGLU,
-                             &layer_cfg, stream);
+                             weight_grad_.data(), 0, ws_.data(), NVTE_EP_ACTIVATION_SWIGLU,
+                             &layer_cfg, nullptr, stream);
   });
 }
 
@@ -1168,7 +1177,7 @@ Error_Type EpDispatchGemmBwdFFI(
     nvte_ep_dispatch_gemm_bwd(handle_mem_.data(), grad_gemm_out_.data(), grad_recv_w_.data(),
                               offsets_.data(), weight_.data(), wgrad_input_.data(),
                               grad_recv_tokens_.data(), grad_tokens_.data(), grad_topk_.data(),
-                              weight_grad_.data(), 0, ws_.data(), &layer_cfg, stream);
+                              weight_grad_.data(), 0, ws_.data(), &layer_cfg, nullptr, stream);
   });
 }
 

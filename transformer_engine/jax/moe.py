@@ -2359,7 +2359,7 @@ def _ep_overlap_errors(
     elif num_experts % math.prod(mesh.shape[a] for a in ep_axes):
         errors.append("num_experts must be divisible by the EP size")
     try:
-        from .ep import ep_overlap_comm_sms, ep_overlap_num_topk
+        from .ep import ep_overlap_comm_sms, ep_overlap_group, ep_overlap_num_topk
 
         if ep_overlap_num_topk() != _num_experts_per_tok(router_info):
             errors.append(
@@ -2370,6 +2370,11 @@ def _ep_overlap_errors(
         if ep_overlap_comm_sms() <= 0:
             errors.append(
                 "ep_bootstrap ran without communication SMs for the overlap; pass max_num_sms > 0"
+            )
+        if not ep_overlap_group():
+            errors.append(
+                "ep_bootstrap ran without overlap=True: the EP group must know it runs the"
+                " overlapped calls (deterministic groups then fix the token order they need)"
             )
     except RuntimeError as exc:
         errors.append(str(exc))
