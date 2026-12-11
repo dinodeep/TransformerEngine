@@ -311,6 +311,7 @@ def mesh(use_cudnn_fusion):
             mesh_resource=EXPLICIT_MESH_RESOURCE,
             num_topk=TOPK,
             max_num_sms=OVERLAP_COMM_SMS,
+            overlap=True,
         )
     record_ep_bootstrap_signature_for_moe(
         num_experts=NUM_EXPERTS,
@@ -1850,7 +1851,6 @@ def test_ep_overlap_no_kernel_compile_at_execution(
         combine_gemm.get_ep_combine_gemm_workspace_layout,
         wgrad_gemm.get_ep_wgrad_function,
         wgrad_gemm.get_ep_wgrad_workspace_layout,
-        wgrad_gemm.get_ep_wgrad_reads_descriptors,
         get_mxfp8_requantization_function,
     )
     calls = []
