@@ -1888,6 +1888,104 @@ def test_ep_overlap_no_kernel_compile_at_execution(
     assert len(calls) == after_compile, f"compiled/looked up at execution: {calls[after_compile:]}"
 
 
+# With NVTE_EP_OVERLAP_COLLECTIVE_STREAM=1, the fused calls that launch a combine run on XLA's
+# collective stream; the others stay on the compute stream.
+OVERLAP_COLLECTIVE_STREAM_TARGETS = ("te_ep_combine_gemm_fwd_ffi", "te_ep_dispatch_gemm_bwd_ffi")
+
+
+def _collective_stream_targets(compiled_hlo):
+    """The overlap custom calls of the compiled HLO that XLA runs asynchronously on its collective
+    stream: those inside a computation that an async start annotated for that stream calls."""
+    computations, current = {}, None
+    for line in compiled_hlo.splitlines():
+        m = re.match(r"^(?:ENTRY )?%?([\w.\-]+) ", line)
+        if m and line.rstrip().endswith("{"):
+            current = m.group(1)
+            computations[current] = []
+        elif current is not None:
+            computations[current].append(line)
+    wrapped = set()
+    for lines in computations.values():
+        for line in lines:
+            if "-start(" in line and '_xla_stream_annotation="collective"' in line:
+                wrapped.update(re.findall(r"(?:calls|to_apply)=%?([\w.\-]+)", line))
+    # Follow nested calls of the wrapped computations.
+    pending = list(wrapped)
+    while pending:
+        name = pending.pop()
+        for line in computations.get(name, ()):
+            for callee in re.findall(r"(?:calls|to_apply)=%?([\w.\-]+)", line):
+                if callee not in wrapped:
+                    wrapped.add(callee)
+                    pending.append(callee)
+    found = set()
+    for name in wrapped:
+        for line in computations.get(name, ()):
+            for target in OVERLAP_TARGETS:
+                if f'custom_call_target="{target}"' in line:
+                    found.add(target)
+    return found
+
+
+@pytest.mark.parametrize("quantization", _QUANTIZATION_CASES)
+def test_ep_overlap_combines_on_collective_stream(
+    mesh, monkeypatch, make_block, use_cudnn_fusion, quantization
+):
+    """With NVTE_EP_OVERLAP_COLLECTIVE_STREAM=1 the forward combine (FC2) and the dispatch backward
+    (FC1 dgrad/wgrad) run on XLA's collective stream and the forward dispatch and the combine
+    backward do not; by default none does. The stream placement leaves the output and every
+    gradient bitwise unchanged."""
+    _skip_unless_overlap_available(True, use_cudnn_fusion)
+
+    block = make_block(
+        enable_ep_overlap=True,
+        intermediate_size=OVERLAP_INTER,
+        quantization_recipe=_quantization_recipe(quantization),
+    )
+    inputs = _make_inputs(jax.random.PRNGKey(61))
+    variables, _, _, _ = _init_apply(block, mesh, inputs, jax.random.PRNGKey(62))
+
+    def run():
+        with _ctx(mesh):
+            x_sh = _shard_inputs(inputs, mesh)
+
+            def loss_fn(variables, x):
+                output = block.apply(variables, x)[0]
+                return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+            compiled = (
+                jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True))
+                .lower(variables, x_sh)
+                .compile()
+            )
+            (_, output), (grads_v, grad_x) = compiled(variables, x_sh)
+        grads = {
+            name: _to_global_numpy(_unwrap(grads_v["params"][name]), mesh)
+            for name in ("gate_kernel", "wi", "wo")
+        }
+        return (
+            compiled.as_text(),
+            _to_global_numpy(output, mesh),
+            grads,
+            _to_global_numpy(grad_x, mesh),
+        )
+
+    monkeypatch.setenv("NVTE_EP_OVERLAP_COLLECTIVE_STREAM", "1")
+    hlo, out, grads, grad_x = run()
+    from transformer_engine.jax.version_utils import is_collective_stream_supported
+
+    if is_collective_stream_supported():
+        assert _collective_stream_targets(hlo) == set(OVERLAP_COLLECTIVE_STREAM_TARGETS)
+    # Default: every call on the compute stream.
+    monkeypatch.delenv("NVTE_EP_OVERLAP_COLLECTIVE_STREAM")
+    hlo_ref, out_ref, grads_ref, grad_x_ref = run()
+    assert not _collective_stream_targets(hlo_ref)
+    np.testing.assert_array_equal(out, out_ref)
+    np.testing.assert_array_equal(grad_x, grad_x_ref)
+    for name, grad in grads.items():
+        np.testing.assert_array_equal(grad, grads_ref[name], err_msg=f"{name} grad differs")
+
+
 @pytest.mark.skipif(not is_mxfp8_supported, reason=mxfp8_reason)
 def test_explicitly_disabled_fusion_with_native_weights(
     mesh, monkeypatch, make_block, use_cudnn_fusion

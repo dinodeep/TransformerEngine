@@ -616,6 +616,12 @@ JAX-Specific Variables
    :Default: ``0``
    :Description: Use the fused prepare + dispatch path for expert parallelism (NCCL EP count mode) instead of separate prepare and dispatch calls. Supported only when EP stays within a single NVLink domain, and the received row order within an expert block may differ from the unfused path. In JAX the value is latched on first use.
 
+.. envvar:: NVTE_EP_OVERLAP_COLLECTIVE_STREAM
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: With the JAX MoE EP/GEMM overlap enabled, run the two fused calls that launch an NCCL EP combine (the forward combine with the second expert GEMM, and the dispatch backward with the first expert GEMM's gradients) on XLA's collective stream, so XLA schedules them as asynchronous collectives and can overlap the combine with independent compute. The forward dispatch and the combine backward stay on the compute stream. Read when the calls are traced.
+
 JAX Triton Extensions
 ^^^^^^^^^^^^^^^^^^^^^
 
