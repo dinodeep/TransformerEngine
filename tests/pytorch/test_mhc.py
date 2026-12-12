@@ -609,3 +609,177 @@ def test_mhc_expand_combine(cfg: MHCConfig, dtype, with_bias):
     torch.testing.assert_close(H_res.grad, H_res_ref.grad, **tols)
     if bias is not None:
         torch.testing.assert_close(bias.grad, bias_ref.grad, **tols)
+
+
+def _mhc_ref_chain(x, phi, alpha, beta, norm_weight, n):
+    """mhc_generate_mix_and_aggregate followed by expand-combine of the aggregate, from the
+    reference operators."""
+    s, b, C, _ = x.shape
+    H, ms = mhc_projection_ref(x.reshape(s * b, n * C), phi, norm_weight)
+    H_pre, H_post, H_res = mhc_scale_ref(H.float(), alpha, beta, ms.float(), n)
+    H_res = mhc_sinkhorn_ref(H_res.view(s, b, n, n), n)
+    out = mhc_aggregate_ref(x, H_pre.view(s, b, n), n)
+    return mhc_expand_combine_ref(out, None, H_post.view(s, b, n), x, H_res, n)
+
+
+def _mhc_te_chain(x, phi, alpha, beta, norm_weight, n, fused, acc_buffer, use_tf32):
+    """The same with TE: `mhc_generate_mix_and_aggregate` (fused backward) or its per-op chain."""
+    s, b, C, _ = x.shape
+    if fused:
+        out, H_post, H_res = mhc_generate_mix_and_aggregate(
+            x, phi, alpha, beta, norm_weight, use_tf32, acc_buffer
+        )
+    else:
+        H, ms = mhc_fused_projection(
+            x.view(s * b, n * C), phi, use_tf32, norm_weight, fused_grad_x_acc_buffer=acc_buffer
+        )
+        H_pre, H_post, H_res = mhc_fused_scale(H, alpha, beta, ms, n)
+        H_res = mhc_fused_sinkhorn(H_res.view(s, b, n, n), n, recompute_hist=True, iters=20)
+        out = mhc_fused_aggregate(x, H_pre.view(s, b, n), n, use_tf32, acc_buffer)
+        H_post = H_post.view(s, b, n)
+    return mhc_fused_expand_combine(out, None, H_post, x, H_res, n, use_tf32, acc_buffer)
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        MHCConfig(8, 32, 32),
+        MHCConfig(8, 128, 16 * 64),
+        MHCConfig(13, 1, 16 * 128),
+        MHCConfig(8, 128, 5129),
+        MHCConfig(2, 2048, 24 * 128),
+        MHCConfig(1, 4096, 4096),  # DeepSeek-V4 hidden size, K = 16384
+    ],
+    ids=MHCConfig.desc,
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("has_norm_weight", [False, True], ids=["no_norm_weight", "norm_weight"])
+@pytest.mark.parametrize("fused_grad_x_acc", [False, True], ids=["no_acc_buffer", "acc_buffer"])
+@pytest.mark.parametrize("use_tf32", [False, True], ids=["ieee", "tf32"])
+def test_mhc_fused_backward(cfg: MHCConfig, dtype, has_norm_weight, fused_grad_x_acc, use_tf32):
+    """`mhc_generate_mix_and_aggregate`'s fused backward (`_mhc_bwd_fused_dx_dphi`) against the
+    per-op chain of TE kernels and an fp32 reference."""
+    reset_rng_states()
+    s, b, C, n = cfg.s, cfg.b, cfg.C, cfg.n
+    N = 2 * n + n * n
+    nC = n * C
+
+    x0 = torch.randn(s, b, C, n, device="cuda", dtype=dtype)
+    leaves0 = [
+        x0,
+        torch.randn(N, nC, device="cuda") * nC**-0.5,
+        1 + 0.1 * torch.randn(3, device="cuda"),
+        0.5 * torch.randn(1, N, device="cuda"),
+        1 + 0.1 * torch.randn(nC, device="cuda") if has_norm_weight else None,
+    ]
+    grad_out = torch.randn(s, b, C, n, device="cuda", dtype=dtype)
+    names = ["x", "phi", "alpha", "beta", "norm_weight"]
+
+    def grads(fn, to_fp32=False):
+        leaves = [
+            None if t is None else (t.float() if to_fp32 else t).clone().requires_grad_(True)
+            for t in leaves0
+        ]
+        out = fn(*leaves)
+        out.backward(grad_out.to(out.dtype))
+        return [None if t is None else t.grad.float() for t in leaves]
+
+    def te(fused):
+        def fn(*leaves):
+            acc = torch.empty(x0.shape, device="cuda") if fused_grad_x_acc else None
+            return _mhc_te_chain(*leaves, n, fused, acc, use_tf32)
+
+        return fn
+
+    fused = grads(te(True))
+    unfused = grads(te(False))
+    truth = grads(lambda *leaves: _mhc_ref_chain(*leaves, n), to_fp32=True)
+
+    def rel_err(grad, ref):
+        return float((grad - ref).norm() / (ref.norm() + 1e-30))
+
+    for name, g_fused, g_unfused, g_truth in zip(names, fused, unfused, truth):
+        if g_truth is None:
+            continue
+        err_fused, err_unfused = rel_err(g_fused, g_truth), rel_err(g_unfused, g_truth)
+        # The fused kernel rounds grad_x once instead of per term and computes dphi from bf16 x
+        # with a bf16 hi + lo split of grad_H (tf32) or the same precision (ieee), so it is at
+        # least about as accurate as the per-op chain.
+        assert err_fused <= 1.5 * err_unfused + 1e-4, f"{name}: {err_fused} vs {err_unfused}"
+        if dtype == torch.float32 and not use_tf32:
+            # fp32 data and IEEE math: only the summation order differs from the reference. An
+            # elementwise tolerance does not fit K = 16384 sums with cancellation, so bound the
+            # relative error instead.
+            assert err_fused < 1e-4, f"{name}: {err_fused}"
+
+
+@pytest.mark.parametrize("M, C", [(4096, 256), (1000, 1024), (64, 4096)])
+@pytest.mark.parametrize("use_tma", [False, True], ids=["pointer", "tma"])
+def test_mhc_bwd_fused_programs_per_sm(M, C, use_tma):
+    """Every config of `_mhc_bwd_fused_dx_dphi` (PROGRAMS_PER_SM is a config parameter, so the grid
+    differs per config) gives the same grad_x and fills the whole partial grad_psi workspace, which
+    is sized for the config with the most programs along M (the other rows are zero-filled)."""
+    import triton
+    from transformer_engine.common.triton.mhc import (
+        _mhc_bwd_fused_dx_dphi,
+        bwd_fused_dx_dphi_configs,
+        bwd_fused_grid,
+        bwd_fused_num_psi_rows,
+    )
+
+    if use_tma and torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("TMA needs sm90+")
+    reset_rng_states()
+    n, N = 4, 24
+    K = n * C
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    phi = torch.randn(N, K, device="cuda") * 0.1
+    grad_h = torch.zeros(M, 32, device="cuda")
+    grad_h[:, :N] = torch.randn(M, N, device="cuda")
+    grad_ms = torch.randn(M, device="cuda")
+    if use_tma:
+        triton.set_allocator(
+            lambda size, alignment, stream: torch.empty(size, device="cuda", dtype=torch.int8)
+        )
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rows = bwd_fused_num_psi_rows(M, K, num_sms)
+    grid = bwd_fused_grid(M, K, num_sms)
+    psi_ref = (grad_h.double().T @ x.double())[:N]
+    grad_x_first = None
+    for config in bwd_fused_dx_dphi_configs():
+        grad_x = torch.empty_like(x)
+        grad_psi = torch.full((rows, 32, K), float("nan"), device="cuda")
+        _mhc_bwd_fused_dx_dphi.fn[grid](
+            x_ptr=x,
+            phi_ptr=phi,
+            norm_weight_ptr=None,
+            grad_h_ptr=grad_h,
+            grad_ms_ptr=grad_ms,
+            grad_agg_ptr=None,
+            h_pre_ptr=None,
+            grad_x_add_ptr=None,
+            grad_x_ptr=grad_x,
+            grad_psi_ptr=grad_psi,
+            num_psi_rows=rows,
+            M=M,
+            N=N,
+            K=K,
+            n=n,
+            BLOCK_SIZE_N=32,
+            precision="ieee",
+            precision_dphi="bf16x2",
+            HAS_NORM_WEIGHT=False,
+            HAS_AGG=False,
+            HAS_ADD=False,
+            USE_TMA=use_tma,
+            num_warps=config.num_warps,
+            num_stages=config.num_stages,
+            **config.kwargs,
+        )
+        assert not grad_psi.isnan().any(), f"unwritten workspace rows with {config}"
+        psi = grad_psi.sum(dim=0)[:N].double()
+        assert (psi - psi_ref).norm() <= 1e-4 * psi_ref.norm(), str(config)
+        if grad_x_first is None:
+            grad_x_first = grad_x
+        else:
+            torch.testing.assert_close(grad_x, grad_x_first, rtol=0, atol=0)

@@ -10,6 +10,9 @@ import torch
 import triton
 
 from transformer_engine.common.triton.mhc import (
+    _mhc_bwd_fused_dx_dphi,
+    bwd_fused_grid,
+    bwd_fused_num_psi_rows,
     _mhc_projection_bwd_fused_dphi,
     _mhc_projection_bwd_fused_dx,
     _mhc_scale_fwd_fused,
@@ -68,6 +71,24 @@ def check_deterministic(operator: str, use_split_k: bool = False):
             f"[{operator}]: use_split_k=True uses atomic add which violates determinism. Either set"
             " use_split_k=False or unset NVTE_ALLOW_NONDETERMINISTIC_ALGO=0."
         )
+
+
+class _FusedBackward:
+    """Links the mHCAggregateOp and mHCProjectionOp of one `mhc_generate_mix_and_aggregate` call
+    so that their x gradients are written by one fused kernel.
+
+    The aggregate backward skips its grad_x = grad_out * H_pre write and leaves grad_out and H_pre
+    here. The projection backward always runs after it (it needs grad_H, which depends on the
+    gradient of H_pre) and adds that term in `_mhc_bwd_fused_dx_dphi`, which also computes dphi
+    in the same pass over x and, with a `fused_grad_x_acc_buffer`, adds the buffer (by then
+    holding the x gradient of `mhc_fused_expand_combine`).
+    """
+
+    __slots__ = ("grad_agg", "h_pre")
+
+    def __init__(self):
+        self.grad_agg = None
+        self.h_pre = None
 
 
 def mhc_generate_mix_and_aggregate(
@@ -155,22 +176,21 @@ def mhc_generate_mix_and_aggregate(
             fused_grad_x_acc_buffer.numel() == x.numel()
         ), "fused_grad_x_acc_buffer.numel() must match x.numel()"
     nC = n * C
-    H, ms = mhc_fused_projection(
+    # One fused backward kernel writes the x gradients of the projection and the aggregate.
+    fused_bwd = _FusedBackward()
+    H, ms = mHCProjectionOp.apply(
         x.view(s * b, nC),
         phi,
-        norm_weight=norm_weight,
-        use_tf32=use_tf32,
-        fused_grad_x_acc_buffer=fused_grad_x_acc_buffer,
-        use_split_k=use_split_k,
+        norm_weight,
+        use_tf32,
+        fused_grad_x_acc_buffer,
+        use_split_k,
+        fused_bwd,
     )
     H_pre, H_post, H_res = mhc_fused_scale(H, alpha, beta, ms, n)
     H_res = mhc_fused_sinkhorn(H_res.view(s, b, n, n), n, recompute_hist=True, iters=20)
-    out = mhc_fused_aggregate(
-        x,
-        H_pre.view(s, b, n),
-        n,
-        use_tf32=use_tf32,
-        fused_grad_x_acc_buffer=fused_grad_x_acc_buffer,
+    out = mHCAggregateOp.apply(
+        x, H_pre.view(s, b, n), n, use_tf32, fused_grad_x_acc_buffer, fused_bwd
     )
     return out, H_post.view(s, b, n), H_res
 
@@ -474,6 +494,7 @@ class mHCProjectionOp(torch.autograd.Function):
         use_tf32=True,
         fused_grad_x_acc_buffer=None,
         use_split_k=False,
+        fused_bwd=None,
     ):
         """
         The forward pass of the fused projection operation. Computes H = x @ phi^T and the mean
@@ -489,6 +510,7 @@ class mHCProjectionOp(torch.autograd.Function):
                          Due to a triton bug (https://github.com/triton-lang/triton/issues/10176), we will use TF32x3 if x is bf16 and phi is fp32, or use IEEE if otherwise.
         n (int): Number of hyper connections, where only n=4 is supported in the current implementation.
         fused_grad_x_acc_buffer (torch.Tensor or None): A pre-allocated buffer for inplace gradient accumulation to avoid PyTorch autograd overhead.
+        fused_bwd (_FusedBackward or None): Set by `mhc_generate_mix_and_aggregate` to compute the backward with `_mhc_bwd_fused_dx_dphi`.
 
         Returns:
         tuple: A tuple of (H, ms) where H is the projected matrix of shape (M, 32) padded for memory alignment (only the first N elements are valid), and ms is the mean square of shape (M,) in FP32.
@@ -518,6 +540,7 @@ class mHCProjectionOp(torch.autograd.Function):
         ctx.phi_dtype = phi.dtype
         ctx.fused_grad_x_acc_buffer = fused_grad_x_acc_buffer
         ctx.use_split_k = use_split_k
+        ctx.fused_bwd = fused_bwd
 
         if norm_weight is not None:
             phi = phi * norm_weight.to(torch.float32)
@@ -602,6 +625,9 @@ class mHCProjectionOp(torch.autograd.Function):
         ms = ms.contiguous().view(
             M,
         )
+
+        if ctx.fused_bwd is not None:
+            return mHCProjectionOp._fused_backward(ctx, x, phi, norm_weight, grad_H, grad_ms)
 
         if ctx.fused_grad_x_acc_buffer is not None:
             grad_x = ctx.fused_grad_x_acc_buffer.view_as(x)
@@ -695,7 +721,86 @@ class mHCProjectionOp(torch.autograd.Function):
             HAS_NORM_WEIGHT=norm_weight is not None,
         )
 
-        return grad_x.to(x.dtype), grad_phi, grad_norm_weight, None, None, None
+        return grad_x.to(x.dtype), grad_phi, grad_norm_weight, None, None, None, None
+
+    @staticmethod
+    def _fused_backward(ctx, x, phi, norm_weight, grad_H, grad_ms):
+        """
+        Backward with `_mhc_bwd_fused_dx_dphi`: one pass over x writes
+        grad_x = grad_H @ (phi * norm_weight) + 2 * x * grad_ms / K
+                 [+ grad_agg * H_pre of the linked mHCAggregateOp] [+ fused_grad_x_acc_buffer]
+        and the partial grad_psi = grad_H^T @ x, reduced here into grad_phi and grad_norm_weight.
+        """
+        M, K = x.shape
+        N = phi.shape[0]
+        n = 4
+        fused_bwd = ctx.fused_bwd
+        grad_agg, H_pre = fused_bwd.grad_agg, fused_bwd.h_pre
+        fused_bwd.grad_agg = fused_bwd.h_pre = None
+        has_agg = grad_agg is not None
+        grad_x_add = ctx.fused_grad_x_acc_buffer
+        if grad_x_add is not None:
+            grad_x_add = grad_x_add.view(M, K)
+
+        grad_x = torch.empty((M, K), device=x.device, dtype=x.dtype)
+        num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        num_psi_rows = bwd_fused_num_psi_rows(M, K, num_sms)
+        grad_psi = torch.empty((num_psi_rows, 32, K), device=x.device, dtype=torch.float32)
+
+        use_tma = (
+            _support_tma(x) and _tma_aligned(x) and (grad_x_add is None or _tma_aligned(grad_x_add))
+        )
+        if use_tma:
+            # TMA descriptors require a global memory allocation. triton.set_allocator stores the
+            # allocator in a ContextVar, so it is set here, in the autograd engine's thread.
+            triton.set_allocator(
+                lambda size, alignment, stream: torch.empty(size, device=x.device, dtype=torch.int8)
+            )
+        if ctx.use_tf32 and x.dtype == torch.bfloat16:
+            # grad_H is split into bf16 hi + lo parts for two bf16 MMAs on the bf16 x tile.
+            precision_dphi = "bf16x2"
+        elif ctx.use_tf32 and norm_weight is not None:
+            precision_dphi = "tf32"
+        elif ctx.use_tf32:
+            # Without norm_weight the per-op backward computes dphi with an fp32 cuBLAS GEMM; tf32x3
+            # keeps the fused path as accurate for fp32 x.
+            precision_dphi = "tf32x3"
+        else:
+            # See https://github.com/triton-lang/triton/issues/10176 and mHCProjectionOp.forward.
+            precision_dphi = "tf32x3" if x.dtype == torch.bfloat16 else "ieee"
+
+        _mhc_bwd_fused_dx_dphi[bwd_fused_grid(M, K, num_sms)](
+            x_ptr=x,
+            phi_ptr=phi,
+            norm_weight_ptr=norm_weight,
+            grad_h_ptr=grad_H,
+            grad_ms_ptr=grad_ms,
+            grad_agg_ptr=grad_agg.view(M, K // n) if has_agg else None,
+            h_pre_ptr=H_pre.to(torch.float32).view(M, n) if has_agg else None,
+            grad_x_add_ptr=grad_x_add,
+            grad_x_ptr=grad_x,
+            grad_psi_ptr=grad_psi,
+            num_psi_rows=num_psi_rows,
+            M=M,
+            N=N,
+            K=K,
+            n=n,
+            BLOCK_SIZE_N=32,
+            precision=ctx.precision,
+            precision_dphi=precision_dphi,
+            HAS_NORM_WEIGHT=norm_weight is not None,
+            HAS_AGG=has_agg,
+            HAS_ADD=grad_x_add is not None,
+            USE_TMA=use_tma,
+        )
+
+        grad_psi = grad_psi.sum(dim=0)[:N]  # Deterministic reduction of the partials
+        if norm_weight is not None:
+            grad_phi = (grad_psi * norm_weight.to(torch.float32)[None, :]).to(phi.dtype)
+            grad_norm_weight = (grad_psi * phi.to(torch.float32)).sum(dim=0).to(norm_weight.dtype)
+        else:
+            grad_phi, grad_norm_weight = grad_psi.to(phi.dtype), None
+        return grad_x, grad_phi, grad_norm_weight, None, None, None, None
 
 
 class mHCScaleFusedOp(torch.autograd.Function):
@@ -1031,7 +1136,7 @@ class mHCAggregateOp(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x, H_pre, n, use_tf32=True, fused_grad_x_acc_buffer=None):
+    def forward(ctx, x, H_pre, n, use_tf32=True, fused_grad_x_acc_buffer=None, fused_bwd=None):
         """
         The forward pass of the aggregate operation. Merges n activation streams into one by
         computing a weighted sum using H_pre:
@@ -1045,6 +1150,7 @@ class mHCAggregateOp(torch.autograd.Function):
         n (int): The number of hyper connections (only n=4 is supported).
         use_tf32 (bool): Whether to use TF32 precision for matmul operations.
         fused_grad_x_acc_buffer (torch.Tensor or None): A pre-allocated buffer for inplace gradient accumulation to avoid PyTorch autograd overhead.
+        fused_bwd (_FusedBackward or None): If set, the backward leaves the x gradient to the linked mHCProjectionOp.
 
         Returns:
         tensor: The aggregated output of shape (s, b, C).
@@ -1082,6 +1188,7 @@ class mHCAggregateOp(torch.autograd.Function):
         ctx.n = n
         ctx.use_tf32 = use_tf32
         ctx.fused_grad_x_acc_buffer = fused_grad_x_acc_buffer
+        ctx.fused_bwd = fused_bwd
 
         return out
 
@@ -1110,7 +1217,13 @@ class mHCAggregateOp(torch.autograd.Function):
         assert n == 4, "Only n=4 is supported in this implementation"
         M = s * b
 
-        if ctx.fused_grad_x_acc_buffer is not None:
+        write_grad_x = ctx.fused_bwd is None
+        if not write_grad_x:
+            # The linked mHCProjectionOp backward adds grad_output * H_pre to its x gradient.
+            ctx.fused_bwd.grad_agg = grad_output
+            ctx.fused_bwd.h_pre = H_pre
+            grad_x = torch.empty(1, device=x.device, dtype=x.dtype)  # not written
+        elif ctx.fused_grad_x_acc_buffer is not None:
             grad_x = ctx.fused_grad_x_acc_buffer.view_as(x)
         else:
             grad_x = torch.empty_like(x)
@@ -1141,15 +1254,16 @@ class mHCAggregateOp(torch.autograd.Function):
             stride_grad_xm=nC,
             stride_grad_xCn=1,
             precision="tf32" if ctx.use_tf32 else "ieee",
-            FUSE_GRAD_X_ACC=ctx.fused_grad_x_acc_buffer is not None,
+            FUSE_GRAD_X_ACC=write_grad_x and ctx.fused_grad_x_acc_buffer is not None,
+            WRITE_GRAD_X=write_grad_x,
         )
 
         grad_H_pre = grad_H_pre.to(H_pre.dtype)  # Cast back to the original dtype of H_pre
 
-        if ctx.fused_grad_x_acc_buffer is not None:
+        if ctx.fused_grad_x_acc_buffer is not None or not write_grad_x:
             grad_x = None
 
-        return grad_x, grad_H_pre, None, None, None
+        return grad_x, grad_H_pre, None, None, None, None
 
 
 class mHCExpandCombineOp(torch.autograd.Function):
