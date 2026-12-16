@@ -687,8 +687,13 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(EpDispatchBwdHandler, EpDispatchBwdFFI,
 
 // ── ep_combine_bwd ────────────────────────────────────────────────────────────
 
+// Backward of combine is a reverse dispatch. E4M3 grads are MXFP8: the compact (unswizzled) E8M0
+// scales grad_scale_inv / grad_expert_out_scale_inv ride with the data, as in dispatch. For other
+// grad dtypes the scale buffers are empty placeholders and ignored.
 Error_Type EpCombineBwdFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffer_Type handle_mem,
-                           Buffer_Type grad, Result_Type grad_expert_out, EpConfig config) {
+                           Buffer_Type grad, Buffer_Type grad_scale_inv,
+                           Result_Type grad_expert_out, Result_Type grad_expert_out_scale_inv,
+                           EpConfig config) {
   (void)ep_state;
   auto grad_dims = grad.dimensions();
   NVTE_CHECK(grad_dims.size() >= 2,
@@ -701,7 +706,21 @@ Error_Type EpCombineBwdFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffe
   const size_t H = static_cast<size_t>(grad_dims.back());
   std::vector<size_t> g_shape = {T_flat, H};
   auto g_dtype = convert_ffi_datatype_to_te_dtype(grad.element_type());
-  auto grad_ = TensorWrapper(grad.untyped_data(), g_shape, g_dtype);
+  const bool is_mxfp8 = g_dtype == DType::kFloat8E4M3;
+  const size_t sc_cols = H / kEpMxfp8BlockSize;
+  TensorWrapper grad_(is_mxfp8 ? NVTE_MXFP8_1D_SCALING : NVTE_DELAYED_TENSOR_SCALING);
+  grad_.set_rowwise_data(grad.untyped_data(), g_dtype, g_shape);
+  if (is_mxfp8) {
+    NVTE_CHECK(H % kEpMxfp8BlockSize == 0, "MXFP8 combine_bwd requires hidden dim divisible by ",
+               kEpMxfp8BlockSize, "; got H=", H);
+    NVTE_CHECK(grad_scale_inv.element_type() == ::xla::ffi::DataType::F8E8M0FNU,
+               "grad_scale_inv must be float8_e8m0fnu for MXFP8 combine_bwd");
+    NVTE_CHECK(grad_scale_inv.element_count() == T_flat * sc_cols,
+               "grad_scale_inv must have T * H/32 elements; got ", grad_scale_inv.element_count(),
+               " for T=", T_flat, ", H=", H);
+    grad_.set_rowwise_scale_inv(grad_scale_inv.untyped_data(), DType::kFloat8E8M0,
+                                std::vector<size_t>{T_flat, sc_cols});
+  }
 
   auto out_dims = grad_expert_out->dimensions();
   NVTE_CHECK(out_dims.size() >= 2,
@@ -710,7 +729,16 @@ Error_Type EpCombineBwdFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffe
   const size_t out_H = static_cast<size_t>(out_dims.back());
   NVTE_CHECK(out_H == H, "grad_expert_out hidden dim (", out_H, ") must match grad H (", H, ")");
   std::vector<size_t> out_shape = {recv_capacity_per_rank, H};
-  auto grad_expert_out_ = TensorWrapper(grad_expert_out->untyped_data(), out_shape, g_dtype);
+  TensorWrapper grad_expert_out_(is_mxfp8 ? NVTE_MXFP8_1D_SCALING : NVTE_DELAYED_TENSOR_SCALING);
+  grad_expert_out_.set_rowwise_data(grad_expert_out->untyped_data(), g_dtype, out_shape);
+  if (is_mxfp8) {
+    NVTE_CHECK(grad_expert_out_scale_inv->element_count() == recv_capacity_per_rank * sc_cols,
+               "grad_expert_out_scale_inv must have recv_pr * H/32 elements; got ",
+               grad_expert_out_scale_inv->element_count());
+    grad_expert_out_.set_rowwise_scale_inv(grad_expert_out_scale_inv->untyped_data(),
+                                           DType::kFloat8E8M0,
+                                           std::vector<size_t>{recv_capacity_per_rank, sc_cols});
+  }
 
   NVTECommWindow no_win{nullptr, 0};
   NVTEEpLayerConfig layer_cfg{.struct_size = sizeof(NVTEEpLayerConfig),
@@ -730,7 +758,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(EpCombineBwdHandler, EpCombineBwdFFI,
                                   .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
                                   .Arg<Buffer_Type>()                         // handle_mem
                                   .Arg<Buffer_Type>()  // grad (w.r.t. result)
+                                  .Arg<Buffer_Type>()  // grad_scale_inv
                                   .Ret<Buffer_Type>()  // grad_expert_out
+                                  .Ret<Buffer_Type>()  // grad_expert_out_scale_inv
                                   .Attrs<EpConfig>(),
                               FFI_CudaGraph_Traits);
 

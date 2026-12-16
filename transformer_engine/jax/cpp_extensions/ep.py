@@ -1306,15 +1306,8 @@ class EpCombineBwdPrimitive(BasePrimitive):
     """FFI primitive for the backward of nvte_ep_combine."""
 
     name = "te_ep_combine_bwd_ffi"
-    multiple_results = False
-    impl_static_args = (
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-    )  # top_k, dispatch_output_per_expert_alignment,
+    multiple_results = True
+    impl_static_args = (3, 4, 5, 6, 7, 8)  # top_k, dispatch_output_per_expert_alignment,
     #                                     topk_idx_dtype, recv_capacity_per_rank, is_outer, resource_axes
     inner_primitive = None
     outer_primitive = None
@@ -1323,6 +1316,7 @@ class EpCombineBwdPrimitive(BasePrimitive):
     def abstract(
         handle_mem_aval,
         grad_aval,
+        grad_scale_inv_aval,
         *,
         top_k,
         dispatch_output_per_expert_alignment,
@@ -1338,10 +1332,17 @@ class EpCombineBwdPrimitive(BasePrimitive):
         assert (
             len(grad_aval.shape) >= 2
         ), f"grad must be at least 2D [..., H], got shape {grad_aval.shape}"
+        _check_token_scale_aval(grad_aval, grad_scale_inv_aval)
         g_dtype = dtypes.canonicalize_dtype(grad_aval.dtype)
         hidden_dim = grad_aval.shape[-1]
         leading = _ep_leading_dims(is_outer)
-        return jax.core.ShapedArray(leading + (recv_capacity_per_rank, hidden_dim), g_dtype)
+        grad_expert_out_aval = jax.core.ShapedArray(
+            leading + (recv_capacity_per_rank, hidden_dim), g_dtype
+        )
+        grad_expert_out_scale_inv_aval = _recv_scale_aval(
+            grad_aval, leading, recv_capacity_per_rank
+        )
+        return grad_expert_out_aval, grad_expert_out_scale_inv_aval
 
     @staticmethod
     def outer_abstract(*args, **kwargs):
@@ -1353,6 +1354,7 @@ class EpCombineBwdPrimitive(BasePrimitive):
         ctx,
         handle_mem,
         grad,
+        grad_scale_inv,
         *,
         top_k,
         dispatch_output_per_expert_alignment,
@@ -1367,6 +1369,7 @@ class EpCombineBwdPrimitive(BasePrimitive):
             ctx,
             handle_mem,
             grad,
+            grad_scale_inv,
             top_k=int(top_k),
             dispatch_output_per_expert_alignment=int(dispatch_output_per_expert_alignment),
             topk_idx_dtype=int(topk_idx_dtype),
@@ -1376,6 +1379,7 @@ class EpCombineBwdPrimitive(BasePrimitive):
     def impl(
         handle_mem,
         grad,
+        grad_scale_inv,
         top_k,
         dispatch_output_per_expert_alignment,
         topk_idx_dtype,
@@ -1384,15 +1388,18 @@ class EpCombineBwdPrimitive(BasePrimitive):
         resource_axes,
     ):
         assert EpCombineBwdPrimitive.inner_primitive is not None
-        return EpCombineBwdPrimitive.inner_primitive.bind(
-            handle_mem,
-            grad,
-            top_k=top_k,
-            dispatch_output_per_expert_alignment=dispatch_output_per_expert_alignment,
-            topk_idx_dtype=topk_idx_dtype,
-            recv_capacity_per_rank=recv_capacity_per_rank,
-            is_outer=is_outer,
-            resource_axes=resource_axes,
+        return tuple(
+            EpCombineBwdPrimitive.inner_primitive.bind(
+                handle_mem,
+                grad,
+                grad_scale_inv,
+                top_k=top_k,
+                dispatch_output_per_expert_alignment=dispatch_output_per_expert_alignment,
+                topk_idx_dtype=topk_idx_dtype,
+                recv_capacity_per_rank=recv_capacity_per_rank,
+                is_outer=is_outer,
+                resource_axes=resource_axes,
+            )
         )
 
     @staticmethod
@@ -1422,14 +1429,18 @@ class EpCombineBwdPrimitive(BasePrimitive):
         result_infos,
     ):
         del is_outer, result_infos
-        arg_shardings = tuple(a.sharding for a in arg_infos)
+        arg_shardings = list(a.sharding for a in arg_infos)
+        # grad_scale_inv follows the grad leading sharding.
+        arg_shardings[2] = NamedSharding(mesh, PartitionSpec(arg_infos[1].sharding.spec[0]))
+        arg_shardings = tuple(arg_shardings)
         # EP-output leading (trailing dims auto-pad to None).
         out_sharding = NamedSharding(mesh, _ep_output_spec(resource_axes=resource_axes))
 
-        def sharded_impl(handle_mem, grad):
+        def sharded_impl(handle_mem, grad, grad_scale_inv):
             return EpCombineBwdPrimitive.impl(
                 handle_mem,
                 grad,
+                grad_scale_inv,
                 top_k,
                 dispatch_output_per_expert_alignment,
                 topk_idx_dtype,
@@ -1438,7 +1449,7 @@ class EpCombineBwdPrimitive(BasePrimitive):
                 resource_axes=resource_axes,
             )
 
-        return mesh, sharded_impl, out_sharding, arg_shardings
+        return mesh, sharded_impl, (out_sharding, out_sharding), arg_shardings
 
     @staticmethod
     def shardy_sharding_rule(*args):
@@ -1446,7 +1457,8 @@ class EpCombineBwdPrimitive(BasePrimitive):
         value_types = args[-2]
         g_rank = len(value_types[1].shape)
         g_axes = " ".join(f"T{i}" for i in range(g_rank - 1)) + " H"
-        return f"EPL hm, {g_axes} -> EPL recv_pr H"
+        sc_axes = " ".join(f"T{i}" for i in range(g_rank - 1)) + " Hs"
+        return f"EPL hm, {g_axes}, {sc_axes} -> EPL recv_pr H, EPL recv_pr Hs"
 
 
 register_primitive(EpCombineBwdPrimitive)
@@ -1673,8 +1685,12 @@ def _ep1_local_combine(cfg, handle, expert_out, num_local_tokens):
     return output.reshape(*output_leading, expert_out.shape[-1])
 
 
-def _ep1_local_combine_bwd(cfg, handle, grad, recv_capacity_per_rank):
-    """The combine transpose is the same local permutation as dispatch."""
+def _ep1_local_combine_bwd(cfg, handle, grad, grad_scale_inv, recv_capacity_per_rank):
+    """The combine transpose is the same local permutation as dispatch.
+
+    Returns ``(grad_expert_out, grad_expert_out_scale_inv)``; the scales are ``None`` unless
+    ``grad`` is MXFP8 data.
+    """
     from ..permutation import pure_jax_token_dispatch
 
     num_groups = handle.sorted_indices.shape[0]
@@ -1690,9 +1706,22 @@ def _ep1_local_combine_bwd(cfg, handle, grad, recv_capacity_per_rank):
         )
         return permuted
 
+    rows = (jnp.arange(num_groups)[:, None], handle.padded_positions)
     compact = jax.vmap(dispatch_one)(grouped_grad, handle.selected_experts)
     output = jnp.zeros((num_groups, recv_capacity_per_rank, grad.shape[-1]), dtype=grad.dtype)
-    return output.at[jnp.arange(num_groups)[:, None], handle.padded_positions].set(compact)
+    output = output.at[rows].set(compact)
+    if not _is_mxfp8_tokens(grad):
+        return output, None
+    # Each scale row follows its token's top_k copies. E8M0 has no zero, so padding rows,
+    # whose data is zero, get a unit scale.
+    grouped_scales = grad_scale_inv.reshape(num_groups, -1, grad_scale_inv.shape[-1])
+    compact_scales = jax.vmap(lambda scales, idx: scales[idx // cfg.top_k])(
+        grouped_scales, handle.sorted_indices
+    )
+    output_scales = jnp.ones(
+        (num_groups, recv_capacity_per_rank, grad_scale_inv.shape[-1]), dtype=grad_scale_inv.dtype
+    )
+    return output, output_scales.at[rows].set(compact_scales)
 
 
 def _ep1_local_dispatch_bwd(cfg, handle, grad, grad_weights, num_local_tokens):
@@ -1919,22 +1948,53 @@ def _ep_dispatch_bwd_nccl(
     )
 
 
-def ep_combine_bwd(cfg: EpLayerConfig, handle_mem, grad, recv_capacity_per_rank):
+def ep_combine_bwd(
+    cfg: EpLayerConfig,
+    handle_mem,
+    grad: Union[jnp.ndarray, ScaledTensor1x],
+    recv_capacity_per_rank,
+):
     """Backward of combine; returns grad_expert_out [num_procs, recv_capacity_per_rank, H].
+
+    ``grad`` is a high-precision array or a rowwise MXFP8 ``ScaledTensor1x`` with compact
+    (unswizzled) scales, which the reverse dispatch routes with the data; ``grad_expert_out``
+    has the same kind as ``grad``.
 
     Pass the dispatch output's row count (``recv_tokens.shape[-2]``), which at EP=1 is
     the local dropless bound rather than the bootstrap capacity.
     """
+    grad_in = grad
+    if isinstance(grad, ScaledTensor1x):
+        grad, grad_scale_inv = grad.data, grad.scale_inv
+    else:
+        grad_scale_inv = empty_token_scale(grad)
     if get_ep_config().ep_size == 1:
-        return _ep1_local_combine_bwd(cfg, handle_mem, grad, recv_capacity_per_rank)
-    return _ep_combine_bwd_nccl(cfg, handle_mem, grad, recv_capacity_per_rank)
+        out, out_scale_inv = _ep1_local_combine_bwd(
+            cfg, handle_mem, grad, grad_scale_inv, recv_capacity_per_rank
+        )
+    else:
+        out, out_scale_inv = _ep_combine_bwd_nccl(
+            cfg, handle_mem, grad, grad_scale_inv, recv_capacity_per_rank
+        )
+    if isinstance(grad_in, ScaledTensor1x):
+        # Combine-bwd output is always rank-3, so the scale boundary is the last axis.
+        return ScaledTensorFactory.create_1x(
+            out,
+            out_scale_inv,
+            scaling_mode=grad_in.scaling_mode,
+            dq_dtype=grad_in.dq_dtype,
+            data_layout=grad_in.data_layout,
+            flatten_axis=-1,
+        )
+    return out
 
 
 @_on_collective_stream
-def _ep_combine_bwd_nccl(cfg, handle_mem, grad, recv_capacity_per_rank):
+def _ep_combine_bwd_nccl(cfg, handle_mem, grad, grad_scale_inv, recv_capacity_per_rank):
     return EpCombineBwdPrimitive.outer_primitive.bind(
         handle_mem,
         grad,
+        grad_scale_inv,
         top_k=int(cfg.top_k),
         dispatch_output_per_expert_alignment=int(cfg.dispatch_output_per_expert_alignment),
         topk_idx_dtype=int(cfg.topk_idx_dtype),

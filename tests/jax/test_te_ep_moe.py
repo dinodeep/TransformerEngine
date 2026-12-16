@@ -50,6 +50,7 @@ import os
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.5")
 
+import re
 import sys
 from functools import partial
 
@@ -595,12 +596,14 @@ def _grad_step(
     x,
     *,
     include_aux=False,
+    return_hlo=False,
 ):
     """Run jax.grad of mean(out^2) [+ aux if include_aux] vs (params, x).
 
     Returns ``(grads_variables, grad_x)`` so callers can check both the
     weight gradients and the input-activation gradient that propagates
-    back to the previous layer.
+    back to the previous layer. With ``return_hlo``, the compiled HLO text
+    of the grad function is appended.
     """
     with _ctx(mesh):
         x_sh = _shard_inputs(x, mesh)
@@ -612,9 +615,14 @@ def _grad_step(
                 loss = loss + aux.astype(jnp.float32)
             return loss
 
-        grads_v, grad_x = jax.jit(jax.grad(loss_fn, argnums=(0, 1)))(variables, x_sh)
+        grad_fn = jax.jit(jax.grad(loss_fn, argnums=(0, 1)))
+        if return_hlo:
+            grad_fn = grad_fn.lower(variables, x_sh).compile()
+        grads_v, grad_x = grad_fn(variables, x_sh)
         jax.block_until_ready(jax.tree_util.tree_leaves(grads_v)[0])
         jax.block_until_ready(grad_x)
+        if return_hlo:
+            return grads_v, grad_x, grad_fn.as_text()
         return grads_v, grad_x
 
 
@@ -1201,9 +1209,29 @@ class TestTeEpMoeRouterInfo:
             )
 
 
+def _combine_bwd_result_dtypes(hlo):
+    """Result dtypes of each ``te_ep_combine_bwd_ffi`` call in compiled HLO text."""
+    calls = [
+        line.split("custom-call(")[0]
+        for line in hlo.splitlines()
+        if 'custom_call_target="te_ep_combine_bwd_ffi"' in line
+    ]
+    assert calls, "te_ep_combine_bwd_ffi not found in the compiled backward"
+    return [re.findall(r"(\w+)\[", call.split("=", 1)[1]) for call in calls]
+
+
+# Relative L2 bound of each MXFP8-dispatch grad vs the high-precision dispatch. Quantizing
+# before the dispatch and the combine backward rounds the same rows as quantizing after them,
+# so the grads match up to reduction order and the requantized FC2 wgrad operand (< 1e-4).
+DISPATCH_MXFP8_GRAD_RTOL = 1e-3
+
+
 @pytest.mark.skipif(get_device_compute_capability(0) < 100, reason="MXFP8 dispatch requires SM100+")
 class TestTeEpMoeDispatchMxfp8:
-    """MXFP8 dispatch matches the high-precision dispatch under the same MXFP8 recipe."""
+    """MXFP8 dispatch matches the high-precision dispatch under the same MXFP8 recipe.
+
+    With early top-k weighting, the combine backward also sends the gradient as MXFP8.
+    """
 
     @pytest.mark.parametrize("config", _CONFIGS)
     def test_forward_and_backward(self, mesh, config, make_block):
@@ -1222,19 +1250,26 @@ class TestTeEpMoeDispatchMxfp8:
         assert np.all(np.isfinite(out_np)), "output has NaN/Inf"
         np.testing.assert_allclose(out_np, out_ref_np, **FWD_TOLERANCE["mxfp8"])
 
-        grads, grad_x = _grad_step(block, variables, mesh, x)
+        grads, grad_x, hlo = _grad_step(block, variables, mesh, x, return_hlo=True)
         grads_ref, grad_x_ref = _grad_step(ref_block, variables, mesh, x)
-        for name in ("gate_kernel", "wi", "wo"):
-            g = _to_global_numpy(_unwrap(grads["params"][name]), mesh).astype(np.float32)
-            g_ref = _to_global_numpy(_unwrap(grads_ref["params"][name]), mesh).astype(np.float32)
-            assert np.all(np.isfinite(g)) and np.any(g != 0.0), f"{name} grad invalid"
-            rel = np.linalg.norm(g - g_ref) / np.linalg.norm(g_ref)
-            assert rel < 0.1, f"{name} grad relative L2 error {rel:.3%} >= 10%"
-        dx = _to_global_numpy(grad_x, mesh).astype(np.float32)
-        dx_ref = _to_global_numpy(grad_x_ref, mesh).astype(np.float32)
-        assert np.all(np.isfinite(dx)) and np.any(dx != 0.0), "d_x invalid"
-        rel = np.linalg.norm(dx - dx_ref) / np.linalg.norm(dx_ref)
-        assert rel < 0.1, f"d_x relative L2 error {rel:.3%} >= 10%"
+        pairs = {
+            name: (_unwrap(grads["params"][name]), _unwrap(grads_ref["params"][name]))
+            for name in ("gate_kernel", "wi", "wo")
+        }
+        pairs["x"] = (grad_x, grad_x_ref)
+        rels = {}
+        for name, (g, g_ref) in pairs.items():
+            g = _to_global_numpy(g, mesh).astype(np.float32)
+            g_ref = _to_global_numpy(g_ref, mesh).astype(np.float32)
+            assert np.all(np.isfinite(g)) and np.any(g != 0.0), f"d_{name} invalid"
+            rels[name] = float(np.linalg.norm(g - g_ref) / np.linalg.norm(g_ref))
+        print("[dispatch-mxfp8] grad rel L2: " + " ".join(f"{k}={v:.4e}" for k, v in rels.items()))
+
+        expected = ["f8e4m3fn", "f8e8m0fnu"] if config.get("apply_topk_weights_early") else ["bf16"]
+        for dtypes in _combine_bwd_result_dtypes(hlo):
+            assert dtypes[: len(expected)] == expected, f"combine-bwd results {dtypes}"
+        for name, rel in rels.items():
+            assert rel < DISPATCH_MXFP8_GRAD_RTOL, f"d_{name} relative L2 error {rel:.3e}"
 
 
 class TestTeEpMoeBackward:

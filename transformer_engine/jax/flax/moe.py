@@ -130,8 +130,9 @@ class _MoEBlock(TransformerEngineBase):
     dispatch_quantization_recipe : Optional[Recipe]
         Recipe used to quantize tokens before EP dispatch so that the dispatch moves quantized
         data plus compact scales instead of high-precision activations. Only MXFP8 recipes are
-        supported, and the hidden size must be a multiple of 512. Defaults to ``None`` (no
-        dispatch quantization).
+        supported, and the hidden size must be a multiple of 512. With
+        ``apply_topk_weights_early=True``, the combine backward then also sends the output
+        gradient in MXFP8. Defaults to ``None`` (no dispatch quantization).
     collect_expert_counts : bool
         Compute global per-expert assignment counts. Set to ``False`` when
         callers do not consume the counts to avoid the associated all-reduce;

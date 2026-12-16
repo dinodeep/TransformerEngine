@@ -750,6 +750,30 @@ def _validate_dispatch_quantizer(dispatch_quantizer, fc1_x_quantizer, hidden):
         )
 
 
+def _dequantize_mxfp8_rows(data, scale_inv, dtype):
+    """Dequantize rowwise MXFP8 ``data [rows, hidden]`` with compact E8M0 scales."""
+    rows, hidden = data.shape
+    blocks = data.astype(jnp.float32).reshape(rows, hidden // 32, 32)
+    scales = scale_inv.reshape(rows, hidden // 32, 1).astype(jnp.float32)
+    return (blocks * scales).reshape(rows, hidden).astype(dtype)
+
+
+def _use_mxfp8_combine_bwd(dispatch_quantizer, fc2_dgrad_quantizer, apply_topk_weights_early):
+    """True when the combine backward sends the output gradient as MXFP8 instead of BF16.
+
+    It follows an MXFP8 ``dispatch_quantizer`` whenever the FC2 GEMMs consume the received
+    gradient as is: with early top-k weighting (otherwise the routing weights scale it first)
+    and an MXFP8 E4M3 grouped FC2 dgrad quantizer, whose operands are then rebuilt from it.
+    """
+    return (
+        dispatch_quantizer is not None
+        and apply_topk_weights_early
+        and isinstance(fc2_dgrad_quantizer, GroupedQuantizer)
+        and fc2_dgrad_quantizer.scaling_mode == ScalingMode.MXFP8_1D_SCALING
+        and fc2_dgrad_quantizer.q_dtype == jnp.float8_e4m3fn
+    )
+
+
 def _with_grouped_weight_buffers(tensor, data, scale_inv, original_shape):
     """Rebuild a dense grouped weight while preserving its quantization metadata."""
     return GroupedScaledTensor1x(
@@ -1236,20 +1260,41 @@ def _ffn_bwd_per_shard(
     use_cudnn_jax_fusion: bool,
     cudnn_native_weight_layout: bool,
     act_params: ActivationParams = ActivationParams(),
+    d_expert_outputs_scale_inv_local: Optional[jnp.ndarray] = None,
+    compute_dtype=None,
 ):
-    """Backward mirror of :func:`_ffn_fwd_per_shard`."""
+    """Backward mirror of :func:`_ffn_fwd_per_shard`.
+
+    ``d_expert_outputs_scale_inv_local`` is set when ``d_expert_outputs_local`` holds MXFP8 data
+    received by the combine backward. The FC2 dgrad GEMM consumes that data directly, and only
+    the colwise FC2 wgrad operand is requantized from it.
+    """
     group_sizes = local_group_sizes.reshape(-1).astype(jnp.int32)
     d_eo_2d = d_expert_outputs_local.reshape(-1, d_expert_outputs_local.shape[-1])
     recv_w_flat = recv_topk_weights_local.reshape(-1)
     fc1_quantizer_set, fc2_quantizer_set = quantizer_sets
 
     # wo bwd
-    casted_d_eo = tex.grouped_quantize(
-        d_eo_2d,
-        fc2_quantizer_set.dgrad,
-        group_sizes,
-        flatten_axis=-1,
-    )
+    if d_expert_outputs_scale_inv_local is None:
+        compute_dtype = d_eo_2d.dtype
+        casted_d_eo = tex.grouped_quantize(
+            d_eo_2d,
+            fc2_quantizer_set.dgrad,
+            group_sizes,
+            flatten_axis=-1,
+        )
+    else:
+        casted_d_eo = tex.grouped_requantize(
+            d_eo_2d,
+            d_expert_outputs_scale_inv_local.reshape(d_eo_2d.shape[0], -1),
+            group_sizes,
+            fc2_quantizer_set.dgrad,
+            compute_dtype,
+        )
+        if has_bias:
+            d_eo_2d = _dequantize_mxfp8_rows(
+                d_eo_2d, d_expert_outputs_scale_inv_local, compute_dtype
+            )
     _casted_d_eo_lhs = casted_d_eo.get_tensor(usage=TensorUsage.LHS)
     _casted_d_eo_rhs = casted_d_eo.get_tensor(usage=TensorUsage.RHS)
     d_wo = tex.grouped_gemm(
@@ -1321,7 +1366,7 @@ def _ffn_bwd_per_shard(
             colwise_data=d_combined_col.reshape(-1),
             colwise_scale_inv=d_combined_scale_col,
             scaling_mode=scaling_mode,
-            dq_dtype=d_eo_2d.dtype,
+            dq_dtype=compute_dtype,
             data_layout=fc1_quantizer_set.dgrad.data_layout,
             q_layout=fc1_quantizer_set.dgrad.q_layout,
             flatten_axis=1,
@@ -1877,6 +1922,9 @@ def _moe_fwd_rule(
             # The dispatched buffer size; EP=1 sizes it from the local token count.
             "recv_pr": recv_tokens.shape[-2],
             "cudnn_native_weight_layout": cudnn_native_weight_layout,
+            "mxfp8_combine_bwd": _use_mxfp8_combine_bwd(
+                dispatch_quantizer, quantizer_sets[1].dgrad, apply_topk_weights_early
+            ),
         }
         # The integer metadata outputs are non-differentiable (see moe()).
         return (output, aux_loss, total_recv_tokens, expert_counts), (ctx, static)
@@ -1946,7 +1994,24 @@ def _moe_bwd_rule(
 
         # ---------------- Combine bwd (global view) ----------------
         d_output = jax.lax.with_sharding_constraint(d_output, NamedSharding(mesh, ep3_spec))
+        grad_scale_inv = None
+        if static["mxfp8_combine_bwd"]:
+            # Send the output gradient as rowwise MXFP8; the FC2 GEMMs consume it directly.
+            dgrad_quantizer = ctx.quantizer_sets[1].dgrad
+            d_output = tex.quantize(
+                d_output,
+                QuantizerFactory.create(
+                    scaling_mode=dgrad_quantizer.scaling_mode,
+                    q_dtype=dgrad_quantizer.q_dtype,
+                    q_layout=QuantizeLayout.ROWWISE,
+                ),
+            )
         grad_pre_combine = tex.ep_combine_bwd(ctx.cfg, ctx.handle_mem, d_output, recv_pr)
+        if static["mxfp8_combine_bwd"]:
+            grad_pre_combine, grad_scale_inv = grad_pre_combine.data, grad_pre_combine.scale_inv
+            grad_scale_inv = jax.lax.with_sharding_constraint(
+                grad_scale_inv, NamedSharding(mesh, ep3_spec)
+            )
         grad_pre_combine = jax.lax.with_sharding_constraint(
             grad_pre_combine, NamedSharding(mesh, ep3_spec)
         )
@@ -1988,11 +2053,19 @@ def _moe_bwd_rule(
             ctx.local_group_sizes,
             ctx.recv_topk_weights,
         ]
+        if grad_scale_inv is not None:
+            bwd_in_specs += (ep3_spec,)
+            bwd_in_args.append(grad_scale_inv)
 
         def _ffn_bwd_body(*args):
+            d_eo_scale_inv = None
+            if grad_scale_inv is not None:
+                *args, d_eo_scale_inv = args
             grads = _ffn_bwd_per_shard(
                 *args,
                 ctx.quantizer_sets,
+                d_expert_outputs_scale_inv_local=d_eo_scale_inv,
+                compute_dtype=ctx.x.dtype,
                 activation_type=activation_type,
                 act_params=act_params,
                 apply_topk_weights_early=apply_topk_weights_early,
@@ -2388,8 +2461,10 @@ def moe(
         Quantizer used to quantize tokens before EP dispatch so that the dispatch moves
         quantized data and compact scales instead of high-precision activations. Only MXFP8
         E4M3 quantizers are supported, and the hidden size must be a multiple of 512. The
-        quantizer's layout is ignored; tokens are always quantized rowwise. Defaults to
-        ``None`` (no dispatch quantization).
+        quantizer's layout is ignored; tokens are always quantized rowwise. With
+        ``apply_topk_weights_early=True`` and MXFP8 E4M3 FC2 dgrad quantizers, the combine
+        backward then also sends the output gradient as rowwise MXFP8; the FC2 wgrad operand is
+        requantized colwise from it. Defaults to ``None`` (no dispatch quantization).
 
     Notes
     -----
