@@ -2255,6 +2255,28 @@ class TestGroupedGemmGluFallback:
             with pytest.warns(UserWarning, match="falling back"):
                 assert _moe_module._select_cudnn_jax_fusion([]) is False
 
+    @pytest.mark.parametrize(
+        "default,expected",
+        [(True, {"use_dynamic_sched": True}), (False, {}), (None, {}), ("missing", {})],
+        ids=["jax_default_dynamic", "jax_default_static", "no_option", "no_entry"],
+    )
+    @pytest.mark.parametrize("entry", ["grouped_gemm_glu_jax_sm100", "grouped_gemm_dglu_jax_sm100"])
+    def test_dynamic_sched_requested_only_where_supported(self, frontend, entry, default, expected):
+        # Frontends whose JAX entry defaults use_dynamic_sched to True support it on the JAX path;
+        # older ones reject it for JAX inputs, so TE must not pass it there.
+        if default == "missing":
+            delattr(frontend, entry)
+        elif default is not None:
+            function = getattr(frontend, entry)
+            parameters = list(inspect.signature(function).parameters.values())
+            parameters.append(
+                inspect.Parameter(
+                    "use_dynamic_sched", inspect.Parameter.KEYWORD_ONLY, default=default
+                )
+            )
+            function.__signature__ = inspect.Signature(parameters)
+        assert _glu_adapter._dynamic_sched_kwargs(entry) == expected
+
     @pytest.mark.parametrize("fc1_dgrad", [jnp.float8_e4m3fn, jnp.float8_e5m2])
     @pytest.mark.parametrize("fc2_dgrad", [jnp.float8_e4m3fn, jnp.float8_e5m2])
     def test_fused_dgrad_dtypes(self, monkeypatch, fc1_dgrad, fc2_dgrad):

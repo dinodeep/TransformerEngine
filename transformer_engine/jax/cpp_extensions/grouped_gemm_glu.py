@@ -184,6 +184,25 @@ def grouped_gemm_glu(
     )
 
 
+def _dynamic_sched_kwargs(jax_entry_name: str) -> dict[str, bool]:
+    """Request cuDNN's dynamic tile scheduler where its JAX path supports it.
+
+    Frontends whose JAX entry point defaults ``use_dynamic_sched`` to True run the scheduler on
+    the JAX path; their shared wrappers, which TE calls, keep a static default, so TE asks for
+    it. Older frontends reject the option for JAX inputs, so it is omitted there. The dynamic
+    schedule gives the same bytes as the static one and stays fast when concurrent kernels
+    (e.g. NCCL collectives) hold SMs.
+    """
+    entry = getattr(importlib.import_module("cudnn"), jax_entry_name, None)
+    try:
+        parameter = inspect.signature(entry).parameters.get("use_dynamic_sched")
+    except (TypeError, ValueError):
+        return {}
+    if parameter is None or parameter.default is not True:
+        return {}
+    return {"use_dynamic_sched": True}
+
+
 def _grouped_gemm_forward(
     cudnn_forward,
     a,
@@ -225,6 +244,7 @@ def _grouped_gemm_forward(
         sf_vec_size=32,
         act_func=act_func,
         generate_c=True,
+        **_dynamic_sched_kwargs("grouped_gemm_glu_jax_sm100"),
         **situ_kwargs,
     )
     return (
@@ -293,6 +313,7 @@ def grouped_gemm_dglu(
         dprob_tensor=None,
         sf_vec_size=32,
         act_func=act_func,
+        **_dynamic_sched_kwargs("grouped_gemm_dglu_jax_sm100"),
         **situ_kwargs,
     )
     return (
